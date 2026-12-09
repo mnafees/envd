@@ -1,0 +1,89 @@
+name: release
+
+# Pushing a tag like v0.1.0 tests the code, builds a static binary for every
+# supported Linux architecture, and publishes them as a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake ninja-build nlohmann-json3-dev
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build
+      - name: Unit test
+        run: build/envd_test
+      - name: Smoke test
+        run: sudo sh tests/smoke.sh build/envd
+
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # arch: name in the release file. triple: GCC prefix. pkg: Ubuntu package providing it.
+          - { arch: x86_64,  triple: x86_64-linux-gnu,      pkg: g++ }
+          - { arch: aarch64, triple: aarch64-linux-gnu,     pkg: g++-aarch64-linux-gnu }
+          - { arch: armv7,   triple: arm-linux-gnueabihf,   pkg: g++-arm-linux-gnueabihf }
+          - { arch: i686,    triple: i686-linux-gnu,        pkg: g++-i686-linux-gnu }
+          - { arch: riscv64, triple: riscv64-linux-gnu,     pkg: g++-riscv64-linux-gnu }
+          - { arch: ppc64le, triple: powerpc64le-linux-gnu, pkg: g++-powerpc64le-linux-gnu }
+          - { arch: s390x,   triple: s390x-linux-gnu,       pkg: g++-s390x-linux-gnu }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.pkg }} cmake ninja-build
+      - name: Build static binary
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.arch }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.triple }}-g++ \
+            -DCMAKE_EXE_LINKER_FLAGS=-static
+          cmake --build build --target envd
+          ${{ matrix.triple }}-strip build/envd
+          file build/envd
+          cp build/envd "envd-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: envd-linux-${{ matrix.arch }}
+          path: envd-${{ github.ref_name }}-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum envd-* > SHA256SUMS
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag
